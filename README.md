@@ -8,8 +8,8 @@
 |---|---|
 | Penyusun | Ferdiansyah Zain, Teknik Informatika, Universitas Pamulang |
 | NIM | 251011402204 |
-| Rilis terbaru | v1.2 |
-| Tanggal | 6 Desember 2026 |
+| Rilis terbaru | v1.1 |
+| Tanggal | 7 Desember 2026 |
 
 ## Daftar Isi
 
