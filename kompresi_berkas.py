@@ -1,5 +1,5 @@
 """
-APLIKASI KOMPRESI BERKAS (mini WinRAR / 7-Zip)
+APLIKASI KOMPRESI BERKAS
 Algoritma buatan sendiri: RLE, Huffman, LZ77 (varian LZSS)
 
 Fitur:
@@ -12,12 +12,17 @@ Fitur:
 
 Cara pakai:
   GUI : python kompresi_berkas.py
-  CLI : python kompresi_berkas.py c <file/folder> <rle|huffman|lz77>
-        python kompresi_berkas.py d <file_terkompres>
+  CLI : python kompresi_berkas.py c <file/folder...> <rle|huffman|lz77> [-p password]
+        python kompresi_berkas.py d <arsip> [-p password]   (ekstrak)
+        python kompresi_berkas.py l <arsip> [-p password]   (daftar isi)
+        python kompresi_berkas.py t <arsip> [-p password]   (uji integritas)
 """
 
+import hashlib
 import heapq
+import hmac
 import os
+import shutil
 import struct
 import sys
 import time
@@ -30,7 +35,8 @@ import zlib
 #   mode: 0 = satu file, 1 = folder
 # ----------------------------------------------------------------------
 MAGIC = b"KRES"
-HEADER_FMT = ">BBHQI"
+HEADER_FMT = ">BBBHQId"
+FLAG_ENC = 1
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
 ALGOS = {"RLE": 1, "Huffman": 2, "LZ77": 3}
@@ -280,58 +286,116 @@ DECOMPRESSORS = {1: rle_decompress, 2: huffman_decompress, 3: lz77_decompress}
 
 
 # ======================================================================
-# PACK / UNPACK FOLDER
+# KRIPTO SEDERHANA UNTUK PASSWORD (PBKDF2-SHA256 + stream cipher SHA-256 + HMAC)
+# Dibuat dari pustaka standar Python, untuk keperluan belajar.
 # ======================================================================
-def pack_folder(folder: str):
-    """Gabungkan seluruh isi folder jadi satu blob. Return (blob, total_ukuran_file)."""
-    folder = os.path.normpath(folder)
+class ArchiveError(Exception):
+    pass
+
+
+class PasswordRequired(ArchiveError):
+    pass
+
+
+class WrongPassword(ArchiveError):
+    pass
+
+
+def _derive_keys(password: str, salt: bytes):
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 60000, 64)
+    return dk[:32], dk[32:]
+
+
+def _xor_stream(key: bytes, data: bytes) -> bytes:
+    n = len(data)
+    if n == 0:
+        return b""
+    ks = b"".join(hashlib.sha256(key + i.to_bytes(8, "big")).digest()
+                  for i in range((n + 31) // 32))[:n]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(ks, "big")).to_bytes(n, "big")
+
+
+def encrypt_payload(password: str, payload: bytes):
+    salt = os.urandom(16)
+    ek, mk = _derive_keys(password, salt)
+    ct = _xor_stream(ek, payload)
+    tag = hmac.new(mk, salt + ct, "sha256").digest()
+    return salt, tag, ct
+
+
+def decrypt_payload(password: str, salt: bytes, tag: bytes, ct: bytes) -> bytes:
+    ek, mk = _derive_keys(password, salt)
+    if not hmac.compare_digest(tag, hmac.new(mk, salt + ct, "sha256").digest()):
+        raise WrongPassword("Password salah atau berkas rusak.")
+    return _xor_stream(ek, ct)
+
+
+# ======================================================================
+# ENTRI ARSIP (banyak file / folder dalam satu arsip, mode "solid")
+#   entri: kind (0=file, 1=folder kosong), path ("a/b.txt"), mtime, data
+# ======================================================================
+def collect_entries(paths):
     entries = []
-    total = 0
-    for root, dirs, files in os.walk(folder):
-        dirs.sort()
-        if not dirs and not files and root != folder:
-            rel = os.path.relpath(root, folder).replace(os.sep, "/")
-            entries.append((1, rel, b""))
-        for f in sorted(files):
-            full = os.path.join(root, f)
-            with open(full, "rb") as fh:
+    for p in paths:
+        p = os.path.normpath(p)
+        base = os.path.basename(p)
+        if os.path.isdir(p):
+            for root_, dirs, files in os.walk(p):
+                dirs.sort()
+                rel_root = os.path.relpath(root_, p)
+                prefix = base if rel_root == "." else base + "/" + rel_root.replace(os.sep, "/")
+                if not dirs and not files:
+                    entries.append({"kind": 1, "path": prefix, "mtime": os.path.getmtime(root_),
+                                    "data": b""})
+                for f in sorted(files):
+                    full = os.path.join(root_, f)
+                    with open(full, "rb") as fh:
+                        data = fh.read()
+                    entries.append({"kind": 0, "path": prefix + "/" + f,
+                                    "mtime": os.path.getmtime(full), "data": data})
+        elif os.path.isfile(p):
+            with open(p, "rb") as fh:
                 data = fh.read()
-            total += len(data)
-            rel = os.path.relpath(full, folder).replace(os.sep, "/")
-            entries.append((0, rel, data))
+            entries.append({"kind": 0, "path": base, "mtime": os.path.getmtime(p), "data": data})
+        else:
+            raise ArchiveError("Sumber tidak ditemukan: " + p)
+    return entries
+
+
+ENTRY_FMT = ">BHQd"
+
+
+def build_blob(entries) -> bytes:
     blob = bytearray(struct.pack(">I", len(entries)))
-    for kind, rel, data in entries:
-        rb = rel.encode("utf-8")
-        blob += struct.pack(">BHQ", kind, len(rb), len(data)) + rb + data
-    return bytes(blob), total
+    for e in entries:
+        rb = e["path"].encode("utf-8")
+        blob += struct.pack(ENTRY_FMT, e["kind"], len(rb), len(e["data"]), e["mtime"]) + rb + e["data"]
+    return bytes(blob)
 
 
-def unpack_folder(blob: bytes, outdir: str):
-    os.makedirs(outdir, exist_ok=True)
-    root_real = os.path.realpath(outdir)
+def parse_blob(blob: bytes):
     count = struct.unpack_from(">I", blob, 0)[0]
     pos = 4
+    out = []
+    step = struct.calcsize(ENTRY_FMT)
     for _ in range(count):
-        kind, nlen, dlen = struct.unpack_from(">BHQ", blob, pos)
-        pos += struct.calcsize(">BHQ")
-        rel = blob[pos:pos + nlen].decode("utf-8")
+        kind, nlen, dlen, mtime = struct.unpack_from(ENTRY_FMT, blob, pos)
+        pos += step
+        path = blob[pos:pos + nlen].decode("utf-8")
         pos += nlen
-        data = blob[pos:pos + dlen]
+        out.append({"kind": kind, "path": path, "size": dlen, "mtime": mtime, "offset": pos})
         pos += dlen
-        target = os.path.realpath(os.path.join(outdir, *rel.split("/")))
-        if not (target == root_real or target.startswith(root_real + os.sep)):
-            raise ValueError("Path tidak aman di dalam arsip: " + rel)
-        if kind == 1:
-            os.makedirs(target, exist_ok=True)
-        else:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "wb") as fh:
-                fh.write(data)
+    return out
 
 
-# ======================================================================
-# FUNGSI UTAMA
-# ======================================================================
+def _safe_target(dest: str, rel: str) -> str:
+    root = os.path.realpath(dest)
+    t = os.path.realpath(os.path.join(dest, *rel.split("/")))
+    if not (t == root or t.startswith(root + os.sep)):
+        raise ArchiveError("Path tidak aman di dalam arsip: " + rel)
+    return t
+
+
 def unique_path(path: str) -> str:
     if not os.path.exists(path):
         return path
@@ -342,110 +406,256 @@ def unique_path(path: str) -> str:
     return f"{base}_{k}{ext}"
 
 
-def _prepare(path: str):
-    """Return (mode, nama, raw_bytes, ukuran_asli_tampilan)."""
-    path = os.path.normpath(path)
-    name = os.path.basename(path)
-    if os.path.isdir(path):
-        blob, total = pack_folder(path)
-        return 1, name, blob, total
-    with open(path, "rb") as fh:
-        data = fh.read()
-    return 0, name, data, len(data)
-
-
-def compress_path(path: str, algo_id: int, save: bool = True, out_path: str = None,
-                  verify: bool = False) -> dict:
-    mode, name, raw, orig_display = _prepare(path)
-
+# ======================================================================
+# KONTENER
+#   MAGIC | algo mode flags nlen orig_size crc mtime | nama | [salt tag] | payload
+#   mode: 0 = satu file, 1 = banyak entri.  flags bit0 = terenkripsi
+# ======================================================================
+def _pack_container(raw, algo_id, mode, name, mtime, password):
     t0 = time.perf_counter()
     payload = COMPRESSORS[algo_id](raw)
     elapsed = time.perf_counter() - t0
-
-    verified = None
-    if verify:
-        verified = DECOMPRESSORS[algo_id](payload, len(raw)) == raw
-
+    plain = payload
+    flags, extra = 0, b""
+    if password:
+        salt, tag, payload = encrypt_payload(password, payload)
+        flags |= FLAG_ENC
+        extra = salt + tag
     nb = name.encode("utf-8")
-    header = MAGIC + struct.pack(HEADER_FMT, algo_id, mode, len(nb), len(raw),
-                                 zlib.crc32(raw) & 0xFFFFFFFF) + nb
-    result = header + payload
+    header = MAGIC + struct.pack(HEADER_FMT, algo_id, mode, flags, len(nb), len(raw),
+                                 zlib.crc32(raw) & 0xFFFFFFFF, mtime) + nb + extra
+    return header + payload, plain, elapsed
 
-    saved_to = None
-    if save:
-        if out_path is None:
-            out_path = os.path.normpath(path) + EXT[algo_id]
-        saved_to = unique_path(out_path)
-        with open(saved_to, "wb") as fh:
-            fh.write(result)
 
-    orig = max(orig_display, 1)
-    return {
-        "algo": ALGO_NAMES[algo_id],
-        "orig": orig_display,
-        "comp": len(result),
-        "ratio": (1 - len(result) / orig) * 100,
-        "time": elapsed,
-        "path": saved_to,
-        "is_folder": mode == 1,
-        "verified": verified,
-    }
+def _parse_container(content: bytes) -> dict:
+    if content[:4] != MAGIC:
+        raise ArchiveError("Bukan berkas hasil kompresi aplikasi ini (header tidak cocok).")
+    try:
+        algo_id, mode, flags, nlen, orig, crc, mtime = struct.unpack_from(HEADER_FMT, content, 4)
+    except struct.error:
+        raise ArchiveError("Header berkas rusak.")
+    if algo_id not in DECOMPRESSORS:
+        raise ArchiveError("Algoritma tidak dikenal.")
+    pos = 4 + HEADER_SIZE
+    name = content[pos:pos + nlen].decode("utf-8", "replace")
+    pos += nlen
+    enc = bool(flags & FLAG_ENC)
+    salt = tag = b""
+    if enc:
+        salt, tag = content[pos:pos + 16], content[pos + 16:pos + 48]
+        pos += 48
+    return {"algo_id": algo_id, "algo": ALGO_NAMES[algo_id], "mode": mode, "enc": enc,
+            "orig": orig, "crc": crc, "mtime": mtime, "name": name, "salt": salt, "tag": tag,
+            "payload": content[pos:]}
 
 
 def inspect_archive(path: str):
-    """Baca header berkas terkompres. Return dict info, atau None kalau bukan berkas kita."""
+    """Baca header saja. Return dict info, atau None kalau bukan berkas kita."""
     try:
         with open(path, "rb") as fh:
-            head = fh.read(4 + HEADER_SIZE + 65535)
-        if head[:4] != MAGIC:
-            return None
-        algo_id, mode, nlen, orig_size, _crc = struct.unpack_from(HEADER_FMT, head, 4)
-        if algo_id not in ALGO_NAMES:
-            return None
-        pos = 4 + HEADER_SIZE
-        return {"algo": ALGO_NAMES[algo_id], "is_folder": mode == 1, "orig": orig_size,
-                "name": head[pos:pos + nlen].decode("utf-8", "replace"),
-                "comp": os.path.getsize(path)}
-    except (OSError, struct.error):
+            head = fh.read(4 + HEADER_SIZE + 65535 + 48)
+        h = _parse_container(head)
+        return {"algo": h["algo"], "is_folder": h["mode"] == 1, "orig": h["orig"],
+                "name": h["name"], "comp": os.path.getsize(path), "encrypted": h["enc"]}
+    except (OSError, ArchiveError):
         return None
 
 
-def decompress_file(path: str, out_dir: str = None) -> dict:
+def load_archive(path: str, password: str = None) -> dict:
+    """Buka arsip: dekripsi, dekompres, verifikasi CRC32, lalu daftar entrinya."""
     with open(path, "rb") as fh:
         content = fh.read()
-    if content[:4] != MAGIC:
-        raise ValueError("Bukan berkas hasil kompresi aplikasi ini (header tidak cocok).")
-    algo_id, mode, nlen, orig_size, crc = struct.unpack_from(HEADER_FMT, content, 4)
-    if algo_id not in DECOMPRESSORS:
-        raise ValueError("Algoritma tidak dikenal.")
-    pos = 4 + HEADER_SIZE
-    name = content[pos:pos + nlen].decode("utf-8")
-    payload = content[pos + nlen:]
-
+    h = _parse_container(content)
+    payload = h["payload"]
+    if h["enc"]:
+        if not password:
+            raise PasswordRequired("Arsip ini dilindungi password.")
+        payload = decrypt_payload(password, h["salt"], h["tag"], payload)
     t0 = time.perf_counter()
-    raw = DECOMPRESSORS[algo_id](payload, orig_size)
+    try:
+        raw = DECOMPRESSORS[h["algo_id"]](payload, h["orig"])
+    except Exception:  # noqa: BLE001
+        raise ArchiveError("Data arsip rusak, tidak bisa didekompres.")
     elapsed = time.perf_counter() - t0
-
-    if len(raw) != orig_size or (zlib.crc32(raw) & 0xFFFFFFFF) != crc:
-        raise ValueError("Verifikasi gagal: data hasil dekompres tidak sama dengan aslinya.")
-
-    out_dir = out_dir or os.path.dirname(os.path.abspath(path))
-    target = unique_path(os.path.join(out_dir, name))
-    if mode == 1:
-        unpack_folder(raw, target)
+    if len(raw) != h["orig"] or (zlib.crc32(raw) & 0xFFFFFFFF) != h["crc"]:
+        raise ArchiveError("Verifikasi gagal: data hasil dekompres tidak sama dengan aslinya.")
+    if h["mode"] == 1:
+        entries = parse_blob(raw)
     else:
-        with open(target, "wb") as fh:
-            fh.write(raw)
+        entries = [{"kind": 0, "path": h["name"], "size": len(raw), "mtime": h["mtime"], "offset": 0}]
+    return {"path": path, "header": h, "raw": raw, "entries": entries, "file_size": len(content),
+            "password": password, "time": elapsed}
 
-    return {
-        "algo": ALGO_NAMES[algo_id],
-        "orig": orig_size,
-        "comp": len(content),
-        "ratio": (1 - len(content) / max(orig_size, 1)) * 100,
-        "time": elapsed,
-        "path": target,
-        "is_folder": mode == 1,
-    }
+
+def extract_targets(arc: dict, dest: str, selected=None, strip_top: bool = False):
+    """Daftar (entri, path_tujuan) yang akan diekstrak."""
+    sel = set(selected) if selected else None
+
+    def chosen(p):
+        return sel is None or p in sel or any(p.startswith(s + "/") for s in sel)
+
+    out = []
+    for e in arc["entries"]:
+        if not chosen(e["path"]):
+            continue
+        rel = e["path"]
+        if strip_top:
+            if "/" not in rel:
+                continue
+            rel = rel.split("/", 1)[1]
+        out.append((e, _safe_target(dest, rel)))
+    return out
+
+
+def extract_entries(arc: dict, dest: str, selected=None, strip_top: bool = False,
+                    overwrite: bool = True) -> dict:
+    os.makedirs(dest, exist_ok=True)
+    raw = arc["raw"]
+    t0 = time.perf_counter()
+    files = total = skipped = 0
+    for e, target in extract_targets(arc, dest, selected, strip_top):
+        if e["kind"] == 1:
+            os.makedirs(target, exist_ok=True)
+            continue
+        if os.path.exists(target) and not overwrite:
+            skipped += 1
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "wb") as fh:
+            fh.write(raw[e["offset"]:e["offset"] + e["size"]])
+        try:
+            os.utime(target, (e["mtime"], e["mtime"]))
+        except (OSError, OverflowError, ValueError):
+            pass
+        files += 1
+        total += e["size"]
+    return {"files": files, "bytes": total, "skipped": skipped, "dest": dest,
+            "time": time.perf_counter() - t0}
+
+
+# ======================================================================
+# FUNGSI UTAMA
+# ======================================================================
+def make_archive(paths, algo_id: int, out_path: str = None, password: str = None,
+                 save: bool = True, verify: bool = False, delete_source: bool = False) -> dict:
+    paths = [os.path.normpath(p) for p in paths]
+    if not paths:
+        raise ArchiveError("Tidak ada sumber yang dipilih.")
+    if len(paths) == 1 and os.path.isfile(paths[0]):
+        mode, name = 0, os.path.basename(paths[0])
+        with open(paths[0], "rb") as fh:
+            raw = fh.read()
+        mtime, orig_display = os.path.getmtime(paths[0]), len(raw)
+    else:
+        mode = 1
+        entries = collect_entries(paths)
+        raw = build_blob(entries)
+        mtime = time.time()
+        orig_display = sum(len(e["data"]) for e in entries)
+        if len(paths) == 1:
+            name = os.path.basename(paths[0])
+        elif out_path:
+            name = os.path.splitext(os.path.basename(out_path))[0]
+        else:
+            name = "Arsip"
+    exact = out_path is not None
+    if out_path is None:
+        if len(paths) == 1:
+            out_path = paths[0] + EXT[algo_id]
+        else:
+            out_path = os.path.join(os.path.dirname(paths[0]), "Arsip" + EXT[algo_id])
+
+    content, plain, elapsed = _pack_container(raw, algo_id, mode, name, mtime, password)
+    verified = None
+    if verify:
+        verified = DECOMPRESSORS[algo_id](plain, len(raw)) == raw
+
+    saved_to = None
+    if save:
+        saved_to = out_path if exact else unique_path(out_path)
+        with open(saved_to, "wb") as fh:
+            fh.write(content)
+        if delete_source and verified is not False:
+            for p in paths:
+                shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+
+    orig = max(orig_display, 1)
+    return {"algo": ALGO_NAMES[algo_id], "orig": orig_display, "comp": len(content),
+            "ratio": (1 - len(content) / orig) * 100, "time": elapsed, "path": saved_to,
+            "is_folder": mode == 1, "verified": verified, "name": name,
+            "encrypted": bool(password)}
+
+
+def compress_path(path: str, algo_id: int, save: bool = True, out_path: str = None,
+                  verify: bool = False, password: str = None) -> dict:
+    return make_archive([path], algo_id, out_path=out_path, password=password, save=save,
+                        verify=verify)
+
+
+def decompress_file(path: str, out_dir: str = None, password: str = None) -> dict:
+    arc = load_archive(path, password)
+    h = arc["header"]
+    out_dir = out_dir or os.path.dirname(os.path.abspath(path))
+    if h["mode"] == 0:
+        target = unique_path(os.path.join(out_dir, h["name"]))
+        with open(target, "wb") as fh:
+            fh.write(arc["raw"])
+        count = 1
+    else:
+        tops = {e["path"].split("/")[0] for e in arc["entries"]}
+        strip = len(tops) == 1 and all(("/" in e["path"]) or e["kind"] == 1 for e in arc["entries"])
+        target = unique_path(os.path.join(out_dir, h["name"]))
+        st = extract_entries(arc, target, strip_top=strip)
+        count = st["files"]
+    return {"algo": h["algo"], "orig": h["orig"], "comp": arc["file_size"],
+            "ratio": (1 - arc["file_size"] / max(h["orig"], 1)) * 100, "time": arc["time"],
+            "path": target, "is_folder": h["mode"] == 1, "count": count}
+
+
+def _full_entries(arc: dict):
+    raw = arc["raw"]
+    return [{"kind": e["kind"], "path": e["path"], "mtime": e["mtime"],
+             "data": raw[e["offset"]:e["offset"] + e["size"]]} for e in arc["entries"]]
+
+
+def _rewrite(arc: dict, entries) -> dict:
+    h = arc["header"]
+    if not entries:
+        raise ArchiveError("Arsip tidak boleh kosong. Hapus saja berkas arsipnya.")
+    name = h["name"] if h["mode"] == 1 else os.path.splitext(h["name"])[0]
+    raw = build_blob(entries)
+    content, _plain, elapsed = _pack_container(raw, h["algo_id"], 1, name, time.time(), arc["password"])
+    tmp = arc["path"] + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(content)
+    os.replace(tmp, arc["path"])
+    total = sum(len(e["data"]) for e in entries)
+    return {"algo": h["algo"], "orig": total, "comp": len(content),
+            "ratio": (1 - len(content) / max(total, 1)) * 100, "time": elapsed,
+            "path": arc["path"], "verified": None}
+
+
+def add_to_archive(path: str, new_paths, password: str = None) -> dict:
+    arc = load_archive(path, password)
+    merged = {e["path"]: e for e in _full_entries(arc)}
+    for e in collect_entries(new_paths):
+        merged[e["path"]] = e
+    return _rewrite(arc, list(merged.values()))
+
+
+def delete_from_archive(path: str, selected, password: str = None) -> dict:
+    arc = load_archive(path, password)
+    sel = set(selected)
+    keep = [e for e in _full_entries(arc)
+            if not (e["path"] in sel or any(e["path"].startswith(s + "/") for s in sel))]
+    return _rewrite(arc, keep)
+
+
+def test_archive(path: str, password: str = None) -> dict:
+    arc = load_archive(path, password)
+    files = sum(1 for e in arc["entries"] if e["kind"] == 0)
+    return {"files": files, "dirs": len(arc["entries"]) - files, "bytes": arc["header"]["orig"],
+            "time": arc["time"], "algo": arc["header"]["algo"], "encrypted": arc["header"]["enc"]}
 
 
 def fmt_size(n: int) -> str:
@@ -459,6 +669,37 @@ def fmt_size(n: int) -> str:
 # ======================================================================
 # GUI
 # ======================================================================
+def load_archive_full(path: str, password: str = None) -> dict:
+    """load_archive + hitung CRC32 tiap file (untuk kolom daftar isi)."""
+    arc = load_archive(path, password)
+    raw = arc["raw"]
+    for e in arc["entries"]:
+        e["crc"] = (zlib.crc32(raw[e["offset"]:e["offset"] + e["size"]]) & 0xFFFFFFFF) if e["kind"] == 0 else None
+    return arc
+
+
+def as_text(data: bytes):
+    """Return str kalau data berupa teks, None kalau biner."""
+    if b"\x00" in data[:4096]:
+        return None
+    for enc in ("utf-8", "cp1252"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def hex_dump(data: bytes) -> str:
+    lines = []
+    for i in range(0, len(data), 16):
+        chunk = data[i:i + 16]
+        hx = " ".join(f"{b:02X}" for b in chunk).ljust(47)
+        asc = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        lines.append(f"{i:08X}  {hx}  {asc}")
+    return "\n".join(lines)
+
+
 GUIDE_TEXT = [
     ("h1", "Panduan Singkat"),
     ("h2", "Cara memakai"),
@@ -472,6 +713,21 @@ GUIDE_TEXT = [
           "Rasio Kompresi (%): seberapa banyak ukuran berkurang. Rumus: (1 - hasil / asli) x 100.\n"
           "   - Positif (hijau) = file mengecil.  Negatif (merah) = file justru membesar.\n"
           "Waktu: lama proses algoritma saja (tanpa membaca/menulis ke disk)."),
+    ("h2", "Menu Arsip"),
+    ("p", "Arsip Baru   : gabungkan banyak file dan folder jadi satu arsip, pilih algoritma, dan pasang password.\n"
+          "Buka         : lihat isi arsip tanpa mengekstrak (nama, ukuran, tipe, tanggal, CRC32). Klik dua kali folder untuk masuk.\n"
+          "Tambah       : masukkan file atau folder baru ke arsip yang sedang dibuka.\n"
+          "Ekstrak ke   : ekstrak semua isi, atau hanya item yang dipilih, ke folder tujuan.\n"
+          "Ekstrak Di Sini: ekstrak ke folder tempat arsip berada.\n"
+          "Uji          : memeriksa arsip tidak rusak (CRC32, dan tag keamanan kalau ada password).\n"
+          "Lihat        : membaca isi file teks langsung dari arsip (biner ditampilkan sebagai hex).\n"
+          "Hapus        : membuang file atau folder terpilih dari arsip.\n"
+          "Info         : ringkasan arsip. Klik kanan pada item juga membuka menu cepat.\n"
+          "Pintasan     : Ctrl+N arsip baru, Ctrl+O buka, F3 lihat, Del hapus dari arsip."),
+    ("h2", "Tentang password"),
+    ("p", "Password dipakai untuk mengenkripsi isi arsip memakai PBKDF2-SHA256, stream cipher berbasis SHA-256, "
+          "dan HMAC untuk mendeteksi password salah. Dibuat dari pustaka standar Python untuk keperluan belajar, "
+          "jadi jangan dipakai untuk melindungi data yang benar-benar rahasia. Kalau lupa password, arsip tidak bisa dibuka."),
     ("h2", "Tombol 'Bandingkan Semua Algoritma'"),
     ("p", "Menjalankan RLE, Huffman, dan LZ77 pada sumber yang sama tanpa menyimpan file, lalu "
           "menampilkan grafik batang dan menandai yang terkecil dengan tanda bintang. "
@@ -517,20 +773,23 @@ def run_gui():
     import subprocess
     import threading
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
 
-    BG, CARD, CARD2 = "#0f172a", "#1e293b", "#273449"
-    ACC, ACC_D = "#38bdf8", "#0ea5e9"
-    TXT, MUT = "#e2e8f0", "#94a3b8"
-    GOOD, BAD, WARN = "#22c55e", "#ef4444", "#f59e0b"
-    DARKTXT = "#06202e"
-    ALGO_COL = {"RLE": WARN, "Huffman": ACC, "LZ77": GOOD}
+    BG, CARD, CARD2, BORDER = "#F5F6FA", "#FFFFFF", "#F1F3F8", "#E3E6EE"
+    ACC, ACC_D, ACC_SOFT = "#4F46E5", "#4338CA", "#EEF0FF"
+    TXT, MUT = "#1E2433", "#667085"
+    GOOD, BAD, WARN, TEAL = "#16A34A", "#DC2626", "#D97706", "#0D9488"
+    DARKTXT = "#FFFFFF"
+    BAN1, BAN2 = "#312E81", "#0F766E"
+    ALGO_COL = {"RLE": WARN, "Huffman": ACC, "LZ77": TEAL}
+    BANNER_COL = {"RLE": "#FBBF24", "Huffman": "#C4B5FD", "LZ77": "#5EEAD4"}
     FONT = "Segoe UI"
 
     root = tk.Tk()
+    root.withdraw()
     root.title("Aplikasi Kompresi Berkas - RLE | Huffman | LZ77")
-    root.geometry("1150x740")
-    root.minsize(1000, 700)
+    root.geometry("1240x780")
+    root.minsize(1120, 720)
     root.configure(bg=BG)
 
     # ---------------- gaya ttk ----------------
@@ -540,10 +799,10 @@ def run_gui():
                  rowheight=26, borderwidth=0, font=(FONT, 9))
     st.configure("Treeview.Heading", background=CARD2, foreground=TXT, relief="flat",
                  font=(FONT, 9, "bold"))
-    st.map("Treeview", background=[("selected", ACC_D)], foreground=[("selected", "#ffffff")])
+    st.map("Treeview", background=[("selected", "#E0E7FF")], foreground=[("selected", TXT)])
     st.map("Treeview.Heading", background=[("active", CARD2)])
-    st.configure("Horizontal.TProgressbar", troughcolor=CARD, background=ACC,
-                 bordercolor=CARD, lightcolor=ACC, darkcolor=ACC)
+    st.configure("Horizontal.TProgressbar", troughcolor=BORDER, background=ACC,
+                 bordercolor=BORDER, lightcolor=ACC, darkcolor=ACC)
     st.configure("TNotebook", background=BG, borderwidth=0)
     st.configure("TNotebook.Tab", background=CARD, foreground=MUT, padding=(18, 8),
                  font=(FONT, 10, "bold"), borderwidth=0)
@@ -553,7 +812,7 @@ def run_gui():
 
     # ---------------- helper widget ----------------
     def card(parent, title):
-        outer = tk.Frame(parent, bg=CARD, highlightbackground="#334155", highlightthickness=1)
+        outer = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         tk.Label(outer, text=title, bg=CARD, fg=ACC, font=(FONT, 11, "bold")).pack(
             anchor="w", padx=14, pady=(10, 4))
         body = tk.Frame(outer, bg=CARD)
@@ -561,11 +820,11 @@ def run_gui():
         return outer, body
 
     def button(parent, text, cmd, kind="normal"):
-        palette = {"primary": (ACC, DARKTXT, ACC_D), "normal": (CARD2, TXT, "#334155")}
+        palette = {"primary": (ACC, DARKTXT, ACC_D), "normal": ("#EAECF3", TXT, "#DDE1EC")}
         bg, fg, hov = palette[kind]
         b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=hov,
                       activeforeground=fg, relief="flat", bd=0, font=(FONT, 10, "bold"),
-                      cursor="hand2", padx=10, pady=8, disabledforeground="#64748b")
+                      cursor="hand2", padx=10, pady=8, disabledforeground="#A3AABB")
         b.bind("<Enter>", lambda e: b.config(bg=hov) if str(b["state"]) == "normal" else None)
         b.bind("<Leave>", lambda e: b.config(bg=bg))
         return b
@@ -573,62 +832,87 @@ def run_gui():
     state = {"source": "", "out": None, "ratio": None}
     q = queue.Queue()
 
-    # ---------------- header ----------------
-    header = tk.Frame(root, bg=BG)
-    header.pack(fill="x", padx=18, pady=(12, 4))
-    tk.Label(header, text="Aplikasi Kompresi Berkas", bg=BG, fg=TXT,
-             font=(FONT, 20, "bold")).pack(side="left")
-    tk.Label(header, text="   RLE  |  Huffman  |  LZ77", bg=BG,
-             fg=MUT, font=(FONT, 10)).pack(side="left", pady=(10, 0))
-    hdr_cv = tk.Canvas(header, height=58, bg=BG, highlightthickness=0)
-    hdr_cv.pack(side="right", fill="x", expand=True, padx=(16, 0))
+    # ---------------- banner gradasi + animasi ----------------
+    def hex2rgb(h):
+        return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
 
-    # ---------------- animasi header: blok data masuk corong lalu mengecil ----------------
-    anim = {"busy": False, "blocks": [], "parts": [], "tick": 0, "flash": 0,
-            "msg": "", "msgcol": GOOD}
+    def mix(c1, c2, t):
+        a, b = hex2rgb(c1), hex2rgb(c2)
+        return "#%02x%02x%02x" % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+    def draw_gradient(cv, w, h, c1, c2, steps=64, tag="bg"):
+        cv.delete(tag)
+        sw_ = w / steps
+        for i in range(steps):
+            cv.create_rectangle(i * sw_, 0, (i + 1) * sw_ + 1, h, fill=mix(c1, c2, i / (steps - 1)),
+                                outline="", tags=tag)
+        cv.tag_lower(tag)
 
     def clamp(v, lo, hi):
         return max(lo, min(hi, v))
 
+    hdr_cv = tk.Canvas(root, height=88, bg=BAN1, highlightthickness=0)
+    hdr_cv.pack(fill="x")
+
+    def draw_banner(event=None):
+        c = hdr_cv
+        w, h = max(c.winfo_width(), 300), int(c["height"])
+        draw_gradient(c, w, h, BAN1, BAN2)
+        c.delete("static")
+        c.create_text(28, 32, anchor="w", text="Kompres Berkas", fill="#FFFFFF",
+                      font=(FONT, 22, "bold"), tags="static")
+        c.create_text(30, 62, anchor="w", text="RLE   •   Huffman   •   LZ77     algoritma buatan sendiri",
+                      fill="#C7D2FE", font=(FONT, 10), tags="static")
+
+    hdr_cv.bind("<Configure>", draw_banner)
+
+    anim = {"busy": False, "blocks": [], "parts": [], "tick": 0, "flash": 0,
+            "msg": "", "msgcol": "#FFFFFF"}
+
     def out_size():
         r = state["ratio"]
         if r is None:
-            return 7.0
-        return clamp(18 * (1 - r / 100), 3.0, 26.0)
+            return 8.0
+        return clamp(20 * (1 - r / 100), 3.0, 28.0)
 
     def burst(cols, msg, msgcol):
-        w = max(hdr_cv.winfo_width(), 200)
-        h = max(hdr_cv.winfo_height(), 40)
+        w = max(hdr_cv.winfo_width(), 300)
+        h = max(hdr_cv.winfo_height(), 60)
+        ok = msgcol != BAD
+        palette = (["#FBBF24", "#C4B5FD", "#5EEAD4", "#FFFFFF", "#FDA4AF"] if ok
+                   else ["#FCA5A5", "#FCD34D", "#FFFFFF"])
+        ax = w * 0.46
         for _ in range(45):
             ang = random.uniform(0, 2 * math.pi)
             sp = random.uniform(2, 7)
-            anim["parts"].append({"x": w * 0.46, "y": h / 2, "vx": math.cos(ang) * sp,
+            anim["parts"].append({"x": ax + (w - ax - 24) * 0.46, "y": h / 2, "vx": math.cos(ang) * sp,
                                   "vy": math.sin(ang) * sp - 2, "life": random.randint(25, 45),
-                                  "col": random.choice(cols)})
-        anim["msg"], anim["msgcol"], anim["flash"] = msg, msgcol, 45
+                                  "col": random.choice(palette)})
+        anim["msg"], anim["msgcol"], anim["flash"] = msg, ("#FFFFFF" if ok else "#FCA5A5"), 45
 
     def anim_frame():
         c = hdr_cv
-        w = max(c.winfo_width(), 200)
-        h = max(c.winfo_height(), 40)
-        c.delete("all")
-        mid = h / 2
+        w, h = max(c.winfo_width(), 300), max(c.winfo_height(), 60)
+        c.delete("fx")
         a = anim
         a["tick"] += 1
-        col = ALGO_COL.get(algo_var.get(), ACC)
+        ax = w * 0.46
+        aw = w - ax - 24
+        mid = h / 2
+        col = BANNER_COL.get(algo_var.get(), "#C7D2FE")
         busy = a["busy"]
         if a["tick"] % (5 if busy else 22) == 0:
-            a["blocks"].append({"x": 0.0, "dy": random.uniform(-h * 0.22, h * 0.22)})
+            a["blocks"].append({"x": 0.0, "dy": random.uniform(-h * 0.2, h * 0.2)})
         speed = 0.011 if busy else 0.004
-        s_in, s_out = 18.0, out_size()
+        s_in, s_out = 20.0, out_size()
         x1, x2 = 0.38, 0.55
-        fx1, fx2 = w * x1, w * x2
-        glow = "#7dd3fc" if (busy and (a["tick"] // 6) % 2) else ACC
-        lw = 3 if busy else 2
-        c.create_line(fx1, mid - s_in / 2 - 4, fx2, mid - s_out / 2 - 4, fill=glow, width=lw)
-        c.create_line(fx1, mid + s_in / 2 + 4, fx2, mid + s_out / 2 + 4, fill=glow, width=lw)
-        c.create_text(8, 4, anchor="nw", text="DATA ASLI", fill=MUT, font=(FONT, 7, "bold"))
-        c.create_text(w - 8, 4, anchor="ne", text="HASIL", fill=MUT, font=(FONT, 7, "bold"))
+        fx1, fx2 = ax + aw * x1, ax + aw * x2
+        glow = "#FFFFFF" if (busy and (a["tick"] // 6) % 2) else "#C7D2FE"
+        lw_ = 3 if busy else 2
+        c.create_line(fx1, mid - s_in / 2 - 4, fx2, mid - s_out / 2 - 4, fill=glow, width=lw_, tags="fx")
+        c.create_line(fx1, mid + s_in / 2 + 4, fx2, mid + s_out / 2 + 4, fill=glow, width=lw_, tags="fx")
+        c.create_text(ax, 6, anchor="nw", text="DATA ASLI", fill="#A5B4FC", font=(FONT, 7, "bold"), tags="fx")
+        c.create_text(ax + aw, 6, anchor="ne", text="HASIL", fill="#A5B4FC", font=(FONT, 7, "bold"), tags="fx")
         alive = []
         for b in a["blocks"]:
             b["x"] += speed
@@ -640,12 +924,12 @@ def run_gui():
             t = clamp((x - x1) / (x2 - x1), 0.0, 1.0)
             s = s_in + (s_out - s_in) * t
             dy = b["dy"] * (1 - 0.75 * t)
-            bc = "#64748b" if t < 0.5 else col
-            cx, cy = x * w, mid + dy
-            c.create_rectangle(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2, fill=bc, outline="")
+            bc = "#CBD5E1" if t < 0.5 else col
+            cx, cy = ax + x * aw, mid + dy
+            c.create_rectangle(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2, fill=bc, outline="", tags="fx")
         if busy:
-            c.create_text(w / 2, h - 4, anchor="s", fill=ACC, font=(FONT, 8, "bold"),
-                          text="memproses" + "." * ((a["tick"] // 8) % 4))
+            c.create_text(ax + aw / 2, h - 6, anchor="s", fill="#FFFFFF", font=(FONT, 8, "bold"),
+                          text="memproses" + "." * ((a["tick"] // 8) % 4), tags="fx")
         ps = []
         for p in a["parts"]:
             p["x"] += p["vx"]
@@ -654,20 +938,92 @@ def run_gui():
             p["life"] -= 1
             if p["life"] > 0 and p["y"] < h + 10:
                 ps.append(p)
-                c.create_rectangle(p["x"], p["y"], p["x"] + 4, p["y"] + 4, fill=p["col"], outline="")
+                c.create_rectangle(p["x"], p["y"], p["x"] + 4, p["y"] + 4, fill=p["col"], outline="",
+                                   tags="fx")
         a["parts"] = ps
         if a["flash"] > 0:
             a["flash"] -= 1
-            c.create_text(w / 2, 4, anchor="n", text=a["msg"], fill=a["msgcol"],
-                          font=(FONT, 10, "bold"))
+            c.create_text(ax + aw / 2, 6, anchor="n", text=a["msg"], fill=a["msgcol"],
+                          font=(FONT, 10, "bold"), tags="fx")
         root.after(33, anim_frame)
 
-    nb = ttk.Notebook(root)
-    nb.pack(fill="both", expand=True, padx=18, pady=(4, 0))
-    tab1 = tk.Frame(nb, bg=BG, padx=0, pady=10)
-    tab2 = tk.Frame(nb, bg=BG, pady=10)
-    nb.add(tab1, text="  Kompresi & Dekompresi  ")
-    nb.add(tab2, text="  Panduan  ")
+    # ---------------- badan: menu samping + halaman ----------------
+    body = tk.Frame(root, bg=BG)
+    body.pack(fill="both", expand=True)
+    side = tk.Frame(body, bg=CARD, width=196, highlightbackground=BORDER, highlightthickness=1)
+    side.pack(side="left", fill="y")
+    side.pack_propagate(False)
+    host = tk.Frame(body, bg=BG)
+    host.pack(side="left", fill="both", expand=True, padx=18)
+    host.grid_rowconfigure(0, weight=1)
+    host.grid_columnconfigure(0, weight=1)
+
+    tk.Label(side, text="MENU", bg=CARD, fg=MUT, font=(FONT, 8, "bold")).pack(anchor="w", padx=18, pady=(16, 4))
+    nav_box = tk.Frame(side, bg=CARD)
+    nav_box.pack(fill="x")
+    nav_items = []
+
+    def paint(it, active, hover=False):
+        bgc = ACC_SOFT if active else ("#F4F5FA" if hover else CARD)
+        for wdg in (it["row"], it["inner"], it["t"], it["c"]):
+            wdg.config(bg=bgc)
+        it["bar"].config(bg=ACC if active else bgc)
+        it["t"].config(fg=ACC if active else TXT)
+
+    def pager_select(frame):
+        frame.tkraise()
+        for it in nav_items:
+            it["active"] = it["frame"] is frame
+            paint(it, it["active"])
+
+    def pager_add(frame, title, caption, index=None):
+        frame.grid(row=0, column=0, sticky="nsew")
+        row = tk.Frame(nav_box, bg=CARD, cursor="hand2")
+        bar_ = tk.Frame(row, width=4, bg=CARD)
+        bar_.pack(side="left", fill="y")
+        inner = tk.Frame(row, bg=CARD)
+        inner.pack(side="left", fill="x", expand=True, padx=(14, 8), pady=10)
+        t = tk.Label(inner, text=title, bg=CARD, fg=TXT, font=(FONT, 11, "bold"), anchor="w")
+        t.pack(fill="x")
+        cp = tk.Label(inner, text=caption, bg=CARD, fg=MUT, font=(FONT, 8), anchor="w")
+        cp.pack(fill="x")
+        it = {"frame": frame, "row": row, "bar": bar_, "inner": inner, "t": t, "c": cp, "active": False}
+        for wdg in (row, bar_, inner, t, cp):
+            wdg.bind("<Button-1>", lambda e, f=frame: pager_select(f))
+            wdg.bind("<Enter>", lambda e, i=it: paint(i, i["active"], True))
+            wdg.bind("<Leave>", lambda e, i=it: paint(i, i["active"]))
+        if index is None:
+            nav_items.append(it)
+        else:
+            nav_items.insert(index, it)
+        for x in nav_items:
+            x["row"].pack_forget()
+        for x in nav_items:
+            x["row"].pack(fill="x")
+
+    tips = ["LZ77 biasanya menghasilkan file terkecil untuk teks dan kode program.",
+            "File JPG, MP3, MP4, dan ZIP sudah terkompres, jadi sulit dikecilkan lagi.",
+            "Centang 'Verifikasi' untuk membuktikan hasil kompresi kembali 100%.",
+            "Klik 'Bandingkan Semua Algoritma' untuk melihat mana yang paling kecil.",
+            "Arsip bisa diberi password. Kalau lupa, arsip tidak bisa dibuka lagi.",
+            "Di menu Arsip, klik dua kali sebuah folder untuk masuk ke dalamnya."]
+    tipbox = tk.Frame(side, bg=ACC_SOFT)
+    tipbox.pack(side="bottom", fill="x", padx=12, pady=14)
+    tk.Label(tipbox, text="TIPS", bg=ACC_SOFT, fg=ACC, font=(FONT, 8, "bold")).pack(anchor="w", padx=12, pady=(10, 0))
+    tip_var = tk.StringVar(value=tips[0])
+    tk.Label(tipbox, textvariable=tip_var, bg=ACC_SOFT, fg=TXT, font=(FONT, 9), justify="left",
+             anchor="w", wraplength=148).pack(fill="x", padx=12, pady=(2, 12))
+    tipn = {"i": 0}
+
+    def next_tip():
+        tipn["i"] = (tipn["i"] + 1) % len(tips)
+        tip_var.set(tips[tipn["i"]])
+        root.after(9000, next_tip)
+
+    tab1 = tk.Frame(host, bg=BG, pady=14)
+    tab2 = tk.Frame(host, bg=BG, pady=14)
+    pager_add(tab1, "Kompres", "File atau folder tunggal")
+    pager_add(tab2, "Panduan", "Cara pakai dan istilah")
 
     # ================= TAB 1 =================
     tab1.columnconfigure(0, minsize=430)
@@ -829,7 +1185,8 @@ def run_gui():
         fw = w * min(abs(r), 100) / 100
         ratio_cv.create_rectangle(0, 2, max(fw, 3), 20, fill=col, outline="")
         label = f"{r:.1f}% lebih kecil" if r >= 0 else f"{abs(r):.1f}% lebih besar"
-        ratio_cv.create_text(w / 2, 11, text=label, fill="#ffffff", font=(FONT, 9, "bold"))
+        ratio_cv.create_text(w / 2, 11, text=label, fill="#FFFFFF" if fw > w * 0.6 else TXT,
+                             font=(FONT, 9, "bold"))
 
     ratio_cv.bind("<Configure>", draw_ratio)
 
@@ -908,7 +1265,7 @@ def run_gui():
             return
         orig = max(chart["orig"], 1)
         p = chart.get("p", 1.0)
-        items = [("Asli", chart["orig"], "#64748b")]
+        items = [("Asli", chart["orig"], "#94A3B8")]
         items += [(r["algo"], r["comp"], ALGO_COL[r["algo"]]) for r in chart["rows"]]
         mx = max(v for _, v, _ in items) or 1
         best = min(chart["rows"], key=lambda r: r["comp"])["algo"]
@@ -944,9 +1301,9 @@ def run_gui():
     for c_ in cols:
         tree.heading(c_, text=heads[c_][0])
         tree.column(c_, width=heads[c_][1], anchor="w" if c_ == "sumber" else "center")
-    tree.tag_configure("good", foreground="#86efac")
-    tree.tag_configure("bad", foreground="#fca5a5")
-    tree.tag_configure("info", foreground="#7dd3fc")
+    tree.tag_configure("good", foreground="#15803D")
+    tree.tag_configure("bad", foreground="#B91C1C")
+    tree.tag_configure("info", foreground="#4338CA")
     sb = ttk.Scrollbar(tw, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=sb.set)
     tree.pack(side="left", fill="both", expand=True)
@@ -988,15 +1345,583 @@ def run_gui():
 
     # ---- Status bar
     bar = tk.Frame(root, bg=BG)
-    bar.pack(fill="x", padx=18, pady=(6, 10))
+    bar.pack(side="bottom", fill="x", padx=18, pady=(6, 10))
     progress = ttk.Progressbar(bar, mode="indeterminate", length=160)
     progress.pack(side="right")
     tk.Label(bar, textvariable=status, bg=BG, fg=MUT, font=(FONT, 9), anchor="w",
              justify="left", wraplength=800).pack(side="left", fill="x", expand=True)
 
+    # ================= TAB ARSIP =================
+    tab3 = tk.Frame(host, bg=BG, pady=14)
+    pager_add(tab3, "Arsip", "Gabung dan kelola isi", index=1)
+    arcs = {"arc": None, "cwd": "", "sort": ("name", False)}
+    tb = {}
+    NEEDS_ARC = ("add", "ext", "exth", "test", "view", "delete", "info")
+
+    toolbar = tk.Frame(tab3, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    toolbar.pack(fill="x")
+
+    def tbtn(key, text, cmd, kind="normal"):
+        b = button(toolbar, text, cmd, kind)
+        b.pack(side="left", padx=(8, 0), pady=8)
+        tb[key] = b
+        return b
+
+    def refresh_toolbar(busy=False):
+        for key, b in tb.items():
+            if busy:
+                b.config(state="disabled")
+            elif key in NEEDS_ARC:
+                b.config(state="normal" if arcs["arc"] else "disabled")
+            else:
+                b.config(state="normal")
+
+    pbar = tk.Frame(tab3, bg=BG)
+    pbar.pack(fill="x", pady=(8, 4))
+    arc_var = tk.StringVar(value="(belum ada arsip dibuka)")
+    tk.Label(pbar, text="Arsip:", bg=BG, fg=MUT, font=(FONT, 9)).pack(side="left")
+    tk.Entry(pbar, textvariable=arc_var, state="readonly", readonlybackground=CARD2, fg=TXT,
+             relief="flat", font=(FONT, 9)).pack(side="left", fill="x", expand=True, padx=(6, 8), ipady=4)
+    tk.Label(pbar, text="Cari:", bg=BG, fg=MUT, font=(FONT, 9)).pack(side="left")
+    filt_var = tk.StringVar()
+    tk.Entry(pbar, textvariable=filt_var, bg=CARD2, fg=TXT, insertbackground=TXT, relief="flat",
+             font=(FONT, 9), width=22).pack(side="left", padx=(6, 0), ipady=4)
+
+    nav = tk.Frame(tab3, bg=BG)
+    nav.pack(fill="x", pady=(0, 4))
+    cwd_var = tk.StringVar(value="Lokasi: /")
+    up_btn = button(nav, "Naik satu folder", None)
+    up_btn.pack(side="left")
+    tk.Label(nav, textvariable=cwd_var, bg=BG, fg=ACC, font=(FONT, 10, "bold")).pack(side="left", padx=10)
+
+    lw = tk.Frame(tab3, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    lw.pack(fill="both", expand=True)
+    cols3 = ("size", "type", "mtime", "crc")
+    tree3 = ttk.Treeview(lw, columns=cols3, show="tree headings", selectmode="extended")
+    spec3 = {"size": ("Ukuran", 110, "e"), "type": ("Tipe", 120, "center"),
+             "mtime": ("Diubah", 150, "center"), "crc": ("CRC32", 100, "center")}
+    tree3.heading("#0", text="Nama", command=lambda: sort_by("name"))
+    tree3.column("#0", width=380, anchor="w")
+    for c_, (t_, w_, a_) in spec3.items():
+        tree3.heading(c_, text=t_, command=lambda cc=c_: sort_by(cc))
+        tree3.column(c_, width=w_, anchor=a_)
+    tree3.tag_configure("folder", foreground=ACC)
+    sb3 = ttk.Scrollbar(lw, orient="vertical", command=tree3.yview)
+    tree3.configure(yscrollcommand=sb3.set)
+    tree3.pack(side="left", fill="both", expand=True)
+    sb3.pack(side="right", fill="y")
+
+    empty_lbl = tk.Label(lw, bg=CARD, fg=MUT, font=(FONT, 11), justify="center",
+                         text="Belum ada arsip yang dibuka\n\nKlik  + Arsip Baru  untuk menggabungkan file dan folder,\n"
+                              "atau  Buka Arsip  untuk melihat isi arsip yang sudah ada.")
+    sum_var = tk.StringVar(value="Belum ada arsip dibuka. Klik 'Buka Arsip' atau '+ Arsip Baru'.")
+    tk.Label(tab3, textvariable=sum_var, bg=BG, fg=MUT, font=(FONT, 9), anchor="w").pack(
+        fill="x", pady=(6, 0))
+
+    def fmt_time(m):
+        try:
+            return time.strftime("%d-%m-%Y %H:%M", time.localtime(m))
+        except (OverflowError, OSError, ValueError):
+            return "-"
+
+    def sort_by(key):
+        cur, rev = arcs["sort"]
+        arcs["sort"] = (key, (not rev) if cur == key else False)
+        refresh_list()
+
+    def selected_paths():
+        return [arcs["cwd"] + iid[2:] for iid in tree3.selection() if iid != "up"]
+
+    def update_summary(*_):
+        arc = arcs["arc"]
+        if not arc:
+            sum_var.set("Belum ada arsip dibuka. Klik 'Buka Arsip' atau '+ Arsip Baru'.")
+            return
+        h = arc["header"]
+        files = sum(1 for e in arc["entries"] if e["kind"] == 0)
+        dirs = len(arc["entries"]) - files
+        ratio = (1 - arc["file_size"] / max(h["orig"], 1)) * 100
+        txt = (f"{h['algo']}{'  |  terenkripsi' if h['enc'] else ''}  |  {dirs} folder, {files} file  |  "
+               f"{fmt_size(h['orig'])} -> {fmt_size(arc['file_size'])} ({ratio:.1f}% hemat)")
+        n = len([i for i in tree3.selection() if i != "up"])
+        if n:
+            txt += f"   |   {n} item dipilih"
+        sum_var.set(txt)
+
+    tree3.bind("<<TreeviewSelect>>", update_summary)
+
+    def refresh_list(*_):
+        tree3.delete(*tree3.get_children())
+        arc = arcs["arc"]
+        cwd_var.set("Lokasi: /" + arcs["cwd"])
+        up_btn.config(state="normal" if arcs["cwd"] else "disabled")
+        update_summary()
+        if not arc:
+            empty_lbl.place(relx=0.5, rely=0.5, anchor="center")
+            return
+        empty_lbl.place_forget()
+        prefix = arcs["cwd"]
+        ft = filt_var.get().strip().lower()
+        folders, files = {}, []
+        for e in arc["entries"]:
+            p = e["path"]
+            if not p.startswith(prefix):
+                continue
+            rest = p[len(prefix):]
+            if not rest:
+                continue
+            if "/" in rest:
+                d = rest.split("/", 1)[0]
+                f = folders.setdefault(d, {"size": 0, "n": 0, "mtime": 0})
+                if e["kind"] == 0:
+                    f["size"] += e["size"]
+                    f["n"] += 1
+                f["mtime"] = max(f["mtime"], e["mtime"])
+            elif e["kind"] == 1:
+                folders.setdefault(rest, {"size": 0, "n": 0, "mtime": e["mtime"]})
+            else:
+                files.append((rest, e))
+        rows = []
+        for d, f in folders.items():
+            rows.append({"iid": "d:" + d, "name": d + "/", "size": f["size"], "type": f"Folder ({f['n']} file)",
+                         "mtime": f["mtime"], "crc": "", "folder": True})
+        for nme, e in files:
+            ext = os.path.splitext(nme)[1].lstrip(".").upper()
+            rows.append({"iid": "f:" + nme, "name": nme, "size": e["size"],
+                         "type": (ext + " File") if ext else "File", "mtime": e["mtime"],
+                         "crc": f"{e['crc']:08X}" if e.get("crc") is not None else "", "folder": False})
+        if ft:
+            rows = [r for r in rows if ft in r["name"].lower()]
+        key, rev = arcs["sort"]
+        kf = {"name": lambda r: r["name"].lower(), "size": lambda r: r["size"],
+              "type": lambda r: r["type"], "mtime": lambda r: r["mtime"],
+              "crc": lambda r: r["crc"]}[key]
+        fol = sorted([r for r in rows if r["folder"]], key=kf, reverse=rev)
+        fil = sorted([r for r in rows if not r["folder"]], key=kf, reverse=rev)
+        if prefix:
+            tree3.insert("", "end", iid="up", text="..", values=("", "Folder induk", "", ""),
+                         tags=("folder",))
+        for r in fol + fil:
+            tree3.insert("", "end", iid=r["iid"], text=r["name"],
+                         values=(fmt_size(r["size"]), r["type"], fmt_time(r["mtime"]), r["crc"]),
+                         tags=("folder",) if r["folder"] else ())
+
+    filt_var.trace_add("write", refresh_list)
+
+    def go_up():
+        parts = arcs["cwd"].rstrip("/").split("/")[:-1]
+        arcs["cwd"] = "/".join(parts) + "/" if parts else ""
+        refresh_list()
+
+    up_btn.config(command=go_up)
+
+    def need_arc():
+        if not arcs["arc"]:
+            messagebox.showinfo("Info", "Buka arsip dulu (tombol 'Buka') atau buat arsip baru.")
+            return None
+        return arcs["arc"]
+
+    def ask_password(msg="Arsip ini dilindungi password.\nMasukkan password:"):
+        return simpledialog.askstring("Password", msg, show="*", parent=root)
+
+    def on_opened(arc, quiet=False):
+        arcs["arc"] = arc
+        if not quiet:
+            arcs["cwd"] = ""
+            filt_var.set("")
+        arc_var.set(arc["path"])
+        refresh_list()
+        refresh_toolbar()
+        if not quiet:
+            pager_select(tab3)
+            status.set(f"Arsip dibuka: {os.path.basename(arc['path'])} ({len(arc['entries'])} entri).")
+            burst([ACC, "#ffffff"], "ARSIP DIBUKA", ACC)
+
+    def open_archive(path=None, password=None):
+        if not path:
+            path = filedialog.askopenfilename(
+                title="Buka arsip",
+                filetypes=[("Berkas kompresi", "*.rle *.huff *.lz77 *.kres"), ("Semua file", "*.*")])
+        if not path:
+            return
+        info = inspect_archive(path)
+        if not info:
+            messagebox.showwarning("Peringatan", "Berkas ini bukan arsip buatan aplikasi ini.")
+            return
+        pw = password
+        if info["encrypted"] and pw is None:
+            pw = ask_password()
+            if pw is None:
+                return
+        run_task(lambda: load_archive_full(path, pw), "Membuka arsip...", on_opened)
+
+    # ---- Ekstrak
+    def extract_to(here=False):
+        arc = need_arc()
+        if not arc:
+            return
+        sel = selected_paths() or None
+        if here:
+            dest = os.path.dirname(os.path.abspath(arc["path"]))
+        else:
+            dest = filedialog.askdirectory(title="Ekstrak ke folder...",
+                                           initialdir=os.path.dirname(os.path.abspath(arc["path"])))
+            if not dest:
+                return
+        dest = os.path.normpath(dest)
+        try:
+            targets = extract_targets(arc, dest, sel)
+        except ArchiveError as e:
+            messagebox.showerror("Error", str(e))
+            return
+        conflicts = sum(1 for e, t in targets if e["kind"] == 0 and os.path.exists(t))
+        overwrite = True
+        if conflicts:
+            ans = messagebox.askyesnocancel(
+                "Berkas sudah ada",
+                f"{conflicts} file sudah ada di folder tujuan.\n\n"
+                "Ya = timpa semuanya\nTidak = lewati yang sudah ada\nBatal = batalkan ekstrak")
+            if ans is None:
+                return
+            overwrite = ans
+
+        def f():
+            return extract_entries(arc, dest, sel, overwrite=overwrite)
+
+        def cb(st):
+            h = arc["header"]
+            r = {"algo": h["algo"], "orig": st["bytes"], "comp": arc["file_size"],
+                 "ratio": (1 - arc["file_size"] / max(h["orig"], 1)) * 100, "time": st["time"],
+                 "verified": None}
+            add_row("Ekstrak", r, os.path.basename(arc["path"]))
+            msg = f"Selesai: {st['files']} file ({fmt_size(st['bytes'])}) diekstrak ke {st['dest']}"
+            if st["skipped"]:
+                msg += f"  ({st['skipped']} dilewati)"
+            status.set(msg)
+            state["out"] = dest
+            out_var.set(dest)
+            btn_open.config(state="normal")
+            burst([GOOD, ACC, "#ffffff"], "DIEKSTRAK", GOOD)
+        run_task(f, "Mengekstrak...", cb)
+
+    # ---- Uji
+    def do_test():
+        arc = need_arc()
+        if not arc:
+            return
+        path, pw = arc["path"], arc["password"]
+
+        def cb(r):
+            msg = (f"Tidak ada error.\n\nAlgoritma: {r['algo']}{' (terenkripsi)' if r['encrypted'] else ''}\n"
+                   f"Isi: {r['dirs']} folder, {r['files']} file ({fmt_size(r['bytes'])})\n"
+                   "Pemeriksaan: tag keamanan (jika ada password) dan CRC32 seluruh data cocok.")
+            status.set("Uji arsip: tidak ada error.")
+            burst([GOOD, "#ffffff"], "ARSIP SEHAT", GOOD)
+            messagebox.showinfo("Uji Arsip", msg)
+        run_task(lambda: test_archive(path, pw), "Menguji integritas arsip...", cb)
+
+    # ---- Lihat
+    def do_view():
+        arc = need_arc()
+        if not arc:
+            return
+        want = [p for p in selected_paths()]
+        ent = None
+        for e in arc["entries"]:
+            if e["kind"] == 0 and (e["path"] in want):
+                ent = e
+                break
+        if ent is None:
+            messagebox.showinfo("Info", "Pilih satu file (bukan folder) untuk dilihat.")
+            return
+        data = arc["raw"][ent["offset"]:ent["offset"] + min(ent["size"], 400000)]
+        txt = as_text(data)
+        if txt is None:
+            txt = "[File biner - tampilan hex 4 KB pertama]\n\n" + hex_dump(data[:4096])
+        elif ent["size"] > 400000:
+            txt += "\n\n[... dipotong, hanya 400 KB pertama ditampilkan ...]"
+        v = tk.Toplevel(root)
+        v.title("Lihat: " + ent["path"])
+        v.geometry("760x520")
+        v.configure(bg=BG)
+        t = tk.Text(v, bg=CARD, fg=TXT, insertbackground=TXT, relief="flat", wrap="none",
+                    font=("Consolas", 10), padx=10, pady=8)
+        ys = ttk.Scrollbar(v, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=ys.set)
+        ys.pack(side="right", fill="y")
+        t.pack(fill="both", expand=True)
+        t.insert("1.0", txt)
+        t.config(state="disabled")
+
+    # ---- Hapus dari arsip
+    def do_delete():
+        arc = need_arc()
+        if not arc:
+            return
+        sel = selected_paths()
+        if not sel:
+            messagebox.showinfo("Info", "Pilih file atau folder yang mau dihapus dari arsip.")
+            return
+        if not messagebox.askyesno("Hapus dari arsip",
+                                   f"Hapus {len(sel)} item dari arsip?\nArsip akan ditulis ulang."):
+            return
+        path, pw = arc["path"], arc["password"]
+
+        def f():
+            r = delete_from_archive(path, sel, pw)
+            return {"r": r, "arc": load_archive_full(path, pw)}
+
+        def cb(res):
+            add_row("Hapus", res["r"], os.path.basename(path))
+            on_opened(res["arc"], quiet=True)
+            status.set(f"{len(sel)} item dihapus dari arsip.")
+            burst([WARN, "#ffffff"], "DIHAPUS", WARN)
+        run_task(f, "Menulis ulang arsip...", cb)
+
+    # ---- Tambah ke arsip
+    def add_items(kind):
+        arc = need_arc()
+        if not arc:
+            return
+        if kind == "files":
+            paths = list(filedialog.askopenfilenames(title="Pilih file untuk ditambahkan"))
+        else:
+            d = filedialog.askdirectory(title="Pilih folder untuk ditambahkan")
+            paths = [d] if d else []
+        if not paths:
+            return
+        path, pw = arc["path"], arc["password"]
+
+        def f():
+            r = add_to_archive(path, paths, pw)
+            return {"r": r, "arc": load_archive_full(path, pw)}
+
+        def cb(res):
+            add_row("Tambah", res["r"], os.path.basename(path))
+            on_opened(res["arc"], quiet=True)
+            status.set(f"{len(paths)} item ditambahkan ke arsip.")
+            burst([GOOD, ACC, "#ffffff"], "DITAMBAHKAN", GOOD)
+        run_task(f, "Menambahkan ke arsip...", cb)
+
+    add_menu = tk.Menu(root, tearoff=0)
+    add_menu.add_command(label="Tambah File...", command=lambda: add_items("files"))
+    add_menu.add_command(label="Tambah Folder...", command=lambda: add_items("folder"))
+
+    def show_add_menu():
+        b = tb["add"]
+        add_menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    # ---- Info
+    def do_info():
+        arc = need_arc()
+        if not arc:
+            return
+        h = arc["header"]
+        files = sum(1 for e in arc["entries"] if e["kind"] == 0)
+        dirs = len(arc["entries"]) - files
+        ratio = (1 - arc["file_size"] / max(h["orig"], 1)) * 100
+        messagebox.showinfo("Info Arsip", (
+            f"Nama arsip   : {os.path.basename(arc['path'])}\n"
+            f"Lokasi       : {os.path.dirname(os.path.abspath(arc['path']))}\n"
+            f"Algoritma    : {h['algo']}\n"
+            f"Password     : {'Ya' if h['enc'] else 'Tidak'}\n"
+            f"Isi          : {dirs} folder, {files} file\n"
+            f"Ukuran asli  : {fmt_size(h['orig'])}\n"
+            f"Ukuran arsip : {fmt_size(arc['file_size'])}\n"
+            f"Rasio        : {ratio:.2f} % hemat\n"
+            f"CRC32 data   : {h['crc']:08X}\n"
+            f"Dibuat       : {fmt_time(h['mtime'])}"))
+
+    # ---- Dialog Arsip Baru
+    def new_archive_dialog():
+        dlg = tk.Toplevel(root)
+        dlg.title("Arsip Baru - Nama dan Parameter")
+        dlg.configure(bg=BG)
+        dlg.transient(root)
+        dlg.resizable(False, False)
+        dlg.grab_set()
+        pad = tk.Frame(dlg, bg=BG, padx=18, pady=14)
+        pad.pack()
+        sources = []
+        src = state["source"]
+        if src and os.path.exists(src) and not inspect_archive(src):
+            sources.append(src)
+        name_var = tk.StringVar()
+        algo2 = tk.StringVar(value=algo_var.get())
+        pw1, pw2 = tk.StringVar(), tk.StringVar()
+        del_var, ver_var, open_var = tk.BooleanVar(value=False), tk.BooleanVar(value=True), tk.BooleanVar(value=True)
+
+        def lab(text, r):
+            tk.Label(pad, text=text, bg=BG, fg=TXT, font=(FONT, 9, "bold")).grid(
+                row=r, column=0, sticky="nw", pady=(8, 0))
+
+        def suggest():
+            if sources and not name_var.get().strip():
+                base = os.path.splitext(os.path.basename(sources[0]))[0] if len(sources) == 1 else "Arsip"
+                name_var.set(os.path.join(os.path.dirname(os.path.abspath(sources[0])),
+                                          base + EXT[ALGOS[algo2.get()]]))
+
+        lab("Nama arsip:", 0)
+        fr0 = tk.Frame(pad, bg=BG)
+        fr0.grid(row=0, column=1, sticky="ew", pady=(8, 0))
+        tk.Entry(fr0, textvariable=name_var, bg=CARD2, fg=TXT, insertbackground=TXT, relief="flat",
+                 width=58).pack(side="left", ipady=4)
+
+        def browse():
+            p = filedialog.asksaveasfilename(
+                parent=dlg, title="Simpan arsip sebagai", defaultextension=EXT[ALGOS[algo2.get()]],
+                filetypes=[("Berkas kompresi", "*.rle *.huff *.lz77 *.kres")])
+            if p:
+                name_var.set(os.path.normpath(p))
+        button(fr0, "Telusuri...", browse).pack(side="left", padx=(6, 0))
+
+        lab("Isi arsip:", 1)
+        fr1 = tk.Frame(pad, bg=BG)
+        fr1.grid(row=1, column=1, sticky="ew", pady=(8, 0))
+        lb = tk.Listbox(fr1, height=6, width=62, bg=CARD2, fg=TXT, relief="flat", selectbackground=ACC_D,
+                        highlightthickness=0, font=(FONT, 9))
+        lb.pack(side="left")
+        for s_ in sources:
+            lb.insert("end", s_)
+        fb = tk.Frame(fr1, bg=BG)
+        fb.pack(side="left", padx=(6, 0), anchor="n")
+
+        def add_src(paths):
+            for p in paths:
+                if not p:
+                    continue
+                p = os.path.normpath(p)
+                if p not in sources:
+                    sources.append(p)
+                    lb.insert("end", p)
+            suggest()
+
+        def rm_src():
+            for i in reversed(lb.curselection()):
+                lb.delete(i)
+                del sources[i]
+        button(fb, "+ File", lambda: add_src(filedialog.askopenfilenames(parent=dlg))).pack(fill="x")
+        button(fb, "+ Folder", lambda: add_src([d for d in [filedialog.askdirectory(parent=dlg)] if d])
+               ).pack(fill="x", pady=4)
+        button(fb, "Hapus dari daftar", rm_src).pack(fill="x")
+
+        lab("Algoritma:", 2)
+        fr2 = tk.Frame(pad, bg=BG)
+        fr2.grid(row=2, column=1, sticky="w", pady=(8, 0))
+        for nme in ALGOS:
+            tk.Radiobutton(fr2, text=nme, value=nme, variable=algo2, bg=BG, fg=TXT, selectcolor=CARD2,
+                           activebackground=BG, activeforeground=TXT, font=(FONT, 10)).pack(side="left", padx=(0, 14))
+
+        lab("Password (opsional):", 3)
+        fr3 = tk.Frame(pad, bg=BG)
+        fr3.grid(row=3, column=1, sticky="w", pady=(8, 0))
+        tk.Entry(fr3, textvariable=pw1, show="*", bg=CARD2, fg=TXT, insertbackground=TXT, relief="flat",
+                 width=24).pack(side="left", ipady=4)
+        tk.Label(fr3, text="  Ulangi:", bg=BG, fg=MUT, font=(FONT, 9)).pack(side="left")
+        tk.Entry(fr3, textvariable=pw2, show="*", bg=CARD2, fg=TXT, insertbackground=TXT, relief="flat",
+                 width=24).pack(side="left", padx=(6, 0), ipady=4)
+
+        lab("Opsi:", 4)
+        fr4 = tk.Frame(pad, bg=BG)
+        fr4.grid(row=4, column=1, sticky="w", pady=(8, 0))
+        for var, txt in ((ver_var, "Verifikasi setelah kompres (buktikan kembali 100%)"),
+                         (open_var, "Buka arsip setelah dibuat"),
+                         (del_var, "Hapus file asli setelah diarsipkan (hati-hati!)")):
+            tk.Checkbutton(fr4, text=txt, variable=var, bg=BG, fg=TXT, selectcolor=CARD2, activebackground=BG,
+                           activeforeground=TXT, font=(FONT, 9)).pack(anchor="w")
+
+        def ok():
+            if not sources:
+                messagebox.showwarning("Peringatan", "Tambahkan minimal satu file atau folder.", parent=dlg)
+                return
+            aid = ALGOS[algo2.get()]
+            out = name_var.get().strip()
+            if not out:
+                suggest()
+                out = name_var.get().strip()
+            if pw1.get() != pw2.get():
+                messagebox.showwarning("Peringatan", "Password dan ulangannya tidak sama.", parent=dlg)
+                return
+            if not out.lower().endswith(KNOWN_EXT):
+                out += EXT[aid]
+            out = os.path.normpath(out)
+            if os.path.exists(out) and not messagebox.askyesno(
+                    "Timpa?", "Arsip dengan nama itu sudah ada. Timpa?", parent=dlg):
+                return
+            if del_var.get() and not messagebox.askyesno(
+                    "Konfirmasi", "File/folder asli akan DIHAPUS setelah arsip dibuat. Lanjutkan?", parent=dlg):
+                return
+            pw, ver, dele, openv = pw1.get() or None, ver_var.get(), del_var.get(), open_var.get()
+            srcs = list(sources)
+            dlg.destroy()
+
+            def f():
+                return make_archive(srcs, aid, out_path=out, password=pw, verify=ver, delete_source=dele)
+
+            def cb(r):
+                add_row("Buat Arsip", r, os.path.basename(out))
+                extra = "Terenkripsi dengan password. " if pw else ""
+                if r.get("verified") is True:
+                    extra += "Verifikasi: identik 100%."
+                show_result(r, extra)
+                status.set("Arsip dibuat: " + r["path"])
+                burst([ALGO_COL[r["algo"]], GOOD, "#ffffff"], "ARSIP DIBUAT", GOOD)
+                if openv:
+                    open_archive(r["path"], pw)
+            run_task(f, "Membuat arsip...", cb)
+
+        bt = tk.Frame(pad, bg=BG)
+        bt.grid(row=5, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        button(bt, "Batal", dlg.destroy).pack(side="right")
+        button(bt, "Buat Arsip", ok, "primary").pack(side="right", padx=8)
+        suggest()
+
+    tree3.bind("<Double-1>", lambda e: on_dbl())
+    tree3.bind("<Delete>", lambda e: do_delete())
+    tree3.bind("<F3>", lambda e: do_view())
+
+    def on_dbl():
+        sel = tree3.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        if iid == "up":
+            go_up()
+        elif iid.startswith("d:"):
+            arcs["cwd"] += iid[2:] + "/"
+            refresh_list()
+        else:
+            do_view()
+
+    ctx = tk.Menu(root, tearoff=0)
+    ctx.add_command(label="Lihat", command=lambda: do_view())
+    ctx.add_command(label="Ekstrak ke...", command=lambda: extract_to())
+    ctx.add_command(label="Hapus dari arsip", command=lambda: do_delete())
+
+    def show_ctx(ev):
+        iid = tree3.identify_row(ev.y)
+        if iid and iid not in tree3.selection():
+            tree3.selection_set(iid)
+        if arcs["arc"]:
+            ctx.tk_popup(ev.x_root, ev.y_root)
+    tree3.bind("<Button-3>", show_ctx)
+
+    tbtn("new", "+ Arsip Baru", lambda: new_archive_dialog(), "primary")
+    tbtn("open", "Buka Arsip", lambda: open_archive())
+    tbtn("add", "Tambah", lambda: show_add_menu())
+    tbtn("ext", "Ekstrak ke...", lambda: extract_to())
+    tbtn("exth", "Ekstrak Di Sini", lambda: extract_to(here=True))
+    tbtn("test", "Uji", lambda: do_test())
+    tbtn("view", "Lihat", lambda: do_view())
+    tbtn("delete", "Hapus", lambda: do_delete())
+    tbtn("info", "Info", lambda: do_info())
+    refresh_toolbar()
+    refresh_list()
+
     # ================= TAB 2 (panduan) =================
     gt = tk.Text(tab2, bg=CARD, fg=TXT, relief="flat", wrap="word", padx=26, pady=18,
-                 font=(FONT, 10), borderwidth=0, highlightthickness=0, spacing3=4)
+                 font=(FONT, 10), borderwidth=0, highlightthickness=1, highlightbackground=BORDER,
+                 spacing3=4)
     gt.tag_configure("h1", font=(FONT, 16, "bold"), foreground=ACC, spacing3=8)
     gt.tag_configure("h2", font=(FONT, 11, "bold"), foreground=WARN, spacing1=12, spacing3=2)
     gt.tag_configure("p", font=(FONT, 10), foreground=TXT)
@@ -1010,6 +1935,7 @@ def run_gui():
 
     def set_busy(busy):
         anim["busy"] = busy
+        refresh_toolbar(busy)
         for b in action_btns:
             b.config(state="disabled" if busy else "normal")
         if busy:
@@ -1023,15 +1949,15 @@ def run_gui():
             return False
         return True
 
-    def run_task(func, msg):
+    def run_task(func, msg, cb):
         set_busy(True)
         status.set(msg)
 
         def worker():
             try:
-                q.put(("ok", func()))
+                q.put(("ok", cb, func()))
             except Exception as e:  # noqa: BLE001
-                q.put(("err", str(e)))
+                q.put(("err", cb, str(e)))
         threading.Thread(target=worker, daemon=True).start()
 
     def do_compress():
@@ -1042,7 +1968,7 @@ def run_gui():
         def f():
             r = compress_path(src, algo, verify=ver)
             return {"kind": "compress", "rows": [("Kompres", r)], "name": os.path.basename(src)}
-        run_task(f, "Mengompres... (file besar bisa memakan waktu, mohon tunggu)")
+        run_task(f, "Mengompres... (file besar bisa memakan waktu, mohon tunggu)", handle)
 
     def do_decompress():
         if not need_source():
@@ -1054,10 +1980,16 @@ def run_gui():
                 "Pilih berkas .rle / .huff / .lz77 lewat tombol 'Berkas Terkompres'.")
             return
 
+        pw = None
+        if inspect_archive(src)["encrypted"]:
+            pw = ask_password()
+            if pw is None:
+                return
+
         def f():
-            r = decompress_file(src)
+            r = decompress_file(src, password=pw)
             return {"kind": "decompress", "rows": [("Dekompres", r)], "name": os.path.basename(src)}
-        run_task(f, "Mendekompres dan memverifikasi CRC32...")
+        run_task(f, "Mendekompres dan memverifikasi CRC32...", handle)
 
     def do_compare():
         if not need_source():
@@ -1067,7 +1999,7 @@ def run_gui():
         def f():
             rows = [("Bandingkan", compress_path(src, aid, save=False)) for aid in ALGOS.values()]
             return {"kind": "compare", "rows": rows, "name": os.path.basename(src)}
-        run_task(f, "Membandingkan 3 algoritma...")
+        run_task(f, "Membandingkan 3 algoritma...", handle)
 
     def open_result_folder():
         p = state["out"]
@@ -1128,10 +2060,10 @@ def run_gui():
     def poll():
         try:
             while True:
-                kind, val = q.get_nowait()
+                kind, cb, val = q.get_nowait()
                 set_busy(False)
                 if kind == "ok":
-                    handle(val)
+                    cb(val)
                 else:
                     status.set("Error: " + val)
                     burst([BAD, WARN], "GAGAL", BAD)
@@ -1144,6 +2076,82 @@ def run_gui():
     draw_chart()
     anim_frame()
     poll()
+    # ================= MENU, PINTASAN, SPLASH =================
+    # pintasan keyboard
+    root.bind("<Control-n>", lambda e: new_archive_dialog())
+    root.bind("<Control-o>", lambda e: open_archive())
+
+    def show_splash():
+        """Layar loading saat aplikasi dibuka."""
+        sp = tk.Toplevel(root)
+        sp.overrideredirect(True)
+        sp.configure(bg=BAN1)
+        sw, sh = 560, 330
+        sp.geometry(f"{sw}x{sh}+{(sp.winfo_screenwidth() - sw) // 2}+{(sp.winfo_screenheight() - sh) // 2}")
+        try:
+            sp.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        cv = tk.Canvas(sp, width=sw, height=sh, bg=BAN1, highlightthickness=0)
+        cv.pack()
+        draw_gradient(cv, sw, sh, BAN1, BAN2, steps=70)
+        total = 80
+        msgs = [(0.00, "Memuat modul RLE..."), (0.22, "Menyiapkan Huffman..."),
+                (0.45, "Menyiapkan LZ77..."), (0.68, "Menyusun antarmuka..."),
+                (0.90, "Hampir siap...")]
+        outs = ["#FBBF24", "#C4B5FD", "#5EEAD4"]
+        blocks = [{"x": -0.1 * i, "dy": random.uniform(-26, 26)} for i in range(8)]
+
+        def frame(i=0):
+            cv.delete("fx")
+            p = i / total
+            e = 1 - (1 - min(p, 1.0)) ** 2
+            mid = 108
+            cx1, cx2 = sw * 0.30, sw * 0.52
+            cv.create_line(cx1, mid - 34, cx2, mid - 10, fill="#E0E7FF", width=3, tags="fx")
+            cv.create_line(cx1, mid + 34, cx2, mid + 10, fill="#E0E7FF", width=3, tags="fx")
+            for b in blocks:
+                b["x"] += 0.018
+                if b["x"] > 1.05:
+                    b["x"] = -0.05
+                    b["dy"] = random.uniform(-26, 26)
+                x = b["x"]
+                t = clamp((x - 0.30) / 0.22, 0.0, 1.0)
+                s = 26 + (9 - 26) * t
+                dy = b["dy"] * (1 - 0.8 * t)
+                col = "#CBD5E1" if t < 0.5 else outs[int(x * 10) % 3]
+                bx, by = x * sw, mid + dy
+                cv.create_rectangle(bx - s / 2, by - s / 2, bx + s / 2, by + s / 2, fill=col, outline="",
+                                    tags="fx")
+            cv.create_text(sw / 2, 184, text="Kompres Berkas", fill="#FFFFFF", font=(FONT, 24, "bold"), tags="fx")
+            cv.create_text(sw / 2, 214, text="RLE   •   Huffman   •   LZ77", fill="#C7D2FE", font=(FONT, 10),
+                           tags="fx")
+            bx0, bx1, by0 = 80, sw - 80, 254
+            cv.create_rectangle(bx0, by0, bx1, by0 + 6, fill="#5B63B7", outline="", tags="fx")
+            cv.create_rectangle(bx0, by0, bx0 + (bx1 - bx0) * e, by0 + 6, fill="#FFFFFF", outline="", tags="fx")
+            label = msgs[0][1]
+            for th, tx in msgs:
+                if p >= th:
+                    label = tx
+            cv.create_text(bx0, by0 + 26, anchor="w", text=label, fill="#C7D2FE", font=(FONT, 9), tags="fx")
+            cv.create_text(bx1, by0 + 26, anchor="e", text=f"{int(e * 100)}%", fill="#FFFFFF",
+                           font=(FONT, 9, "bold"), tags="fx")
+            if i >= total:
+                sp.destroy()
+                root.deiconify()
+                root.lift()
+                return
+            if i > total - 8:
+                try:
+                    sp.attributes("-alpha", max(0.0, (total - i) / 8))
+                except tk.TclError:
+                    pass
+            root.after(30, frame, i + 1)
+        frame()
+
+    pager_select(tab1)
+    next_tip()
+    show_splash()
     root.mainloop()
 
 
@@ -1152,20 +2160,39 @@ def run_gui():
 # ======================================================================
 def run_cli(argv):
     usage = __doc__.split("Cara pakai:")[1]
+    argv = list(argv)
+    pw = None
+    if "-p" in argv:
+        i = argv.index("-p")
+        pw = argv[i + 1] if i + 1 < len(argv) else None
+        del argv[i:i + 2]
     if len(argv) < 2:
         print("Cara pakai:" + usage)
         return
     cmd = argv[0].lower()
-    if cmd == "c" and len(argv) >= 3:
-        algo = {k.lower(): v for k, v in ALGOS.items()}.get(argv[2].lower())
-        if not algo:
-            print("Algoritma harus: rle, huffman, atau lz77")
+    try:
+        if cmd == "c" and len(argv) >= 3:
+            algo = {k.lower(): v for k, v in ALGOS.items()}.get(argv[-1].lower())
+            if not algo:
+                print("Algoritma harus: rle, huffman, atau lz77")
+                return
+            r = make_archive(argv[1:-1], algo, password=pw, verify=True)
+        elif cmd == "d":
+            r = decompress_file(argv[1], password=pw)
+        elif cmd == "l":
+            arc = load_archive(argv[1], pw)
+            for e in arc["entries"]:
+                print(f"{'<DIR>' if e['kind'] else fmt_size(e['size']):>12}  {e['path']}")
             return
-        r = compress_path(argv[1], algo, verify=True)
-    elif cmd == "d":
-        r = decompress_file(argv[1])
-    else:
-        print("Cara pakai:" + usage)
+        elif cmd == "t":
+            t = test_archive(argv[1], pw)
+            print(f"OK: {t['files']} file, {t['dirs']} folder, {fmt_size(t['bytes'])}, algoritma {t['algo']}")
+            return
+        else:
+            print("Cara pakai:" + usage)
+            return
+    except ArchiveError as e:
+        print("Error:", e)
         return
     print(f"Algoritma      : {r['algo']}")
     print(f"Ukuran Asli    : {fmt_size(r['orig'])}")
