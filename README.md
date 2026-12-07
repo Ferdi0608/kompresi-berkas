@@ -2,6 +2,15 @@
 
 Aplikasi kompresi berkas dengan GUI, dibuat dengan Python. Algoritmanya ditulis sendiri tanpa library kompresi: **RLE**, **Huffman**, dan **LZ77**.
 
+## Download
+
+**Windows (langsung pakai, tanpa install Python):**
+[Repository GitHub](https://github.com/Ferdi0608/kompresi-berkas)
+
+Klik dua kali file yang sudah diunduh untuk membuka aplikasinya. Jika muncul peringatan Windows SmartScreen, klik **More info**, lalu **Run anyway**. Peringatan ini muncul karena aplikasinya belum bertanda tangan digital.
+
+Pengguna Mac/Linux atau yang ingin menjalankan dari kode sumber: lihat bagian "Cara menjalankan" di bawah.
+
 ## Fitur
 
 - Kompres satu file, satu folder, atau banyak file dan folder sekaligus
