@@ -9,7 +9,7 @@
 | Penyusun | Ferdiansyah Zain, Teknik Informatika, Universitas Pamulang |
 | NIM | 251011402204 |
 | Rilis terbaru | v1.1 |
-| Tanggal | 7 Desember 2026 |
+| Tanggal | 6 Desember 2026 |
 
 ## Daftar Isi
 
@@ -37,7 +37,7 @@ Dokumen ini mencatat seluruh proses dari awal: memperbaiki lingkungan VS Code da
 | NIM | 251011402204 |
 | Bahasa dan GUI | Python dan Tkinter (bawaan Python) |
 | Repository | https://github.com/Ferdi0608/kompresi-berkas |
-| Rilis terbaru | v1.2 |
+| Rilis terbaru | v1.1 |
 
 ## 2. Analisis Ketentuan Tugas
 
@@ -200,9 +200,22 @@ Setiap hasil kompresi diawali header. Header menyimpan algoritma yang dipakai, u
 
 ### Tampilan versi awal yang dijalankan di laptop
 
-![Gambar 9. Foto layar: aplikasi versi awal (tema gelap) berhasil dijalankan.](images/foto16.jpg)
+![Gambar 9. Foto layar: aplikasi versi awal (v1.0, tema gelap) berhasil dijalankan.](images/foto16.jpg)
 
-*Gambar 9. Foto layar: aplikasi versi awal (tema gelap) berhasil dijalankan.*
+*Gambar 9. Foto layar: aplikasi versi awal (v1.0, tema gelap) berhasil dijalankan.*
+
+### Hasil akhir: tampilan versi 1.1
+
+Setelah `kompresi_berkas.py` di repository diganti dengan kode terbaru dan dirilis sebagai **v1.1**, file `.exe` memperlihatkan tampilan baru: tema terang, banner gradasi dengan animasi blok data, dan menu samping **Kompres**, **Arsip**, serta **Panduan**. Saat dibuka, aplikasi menampilkan layar loading terlebih dahulu.
+
+![Gambar 10. Foto layar: hasil akhir, aplikasi v1.1 berjalan dari file .exe hasil build.](images/terbaru.jpg)
+
+*Gambar 10. Foto layar: hasil akhir, aplikasi v1.1 berjalan dari file .exe hasil build.*
+
+| Versi | Isi dan tampilan |
+|---|---|
+| v1.0 | Rilis pertama. File `.exe` dibuat dari kode awal: tema gelap biru, tab Kompresi dan Dekompresi serta Panduan. |
+| v1.1 | Versi akhir (Latest). Kode terbaru: tema terang, banner gradasi, menu samping (Kompres, Arsip, Panduan), layar loading, serta arsip banyak file dengan password. |
 
 ### Fitur halaman utama pada versi terbaru
 
@@ -236,9 +249,9 @@ Data uji dibuat sintetis agar hasilnya bisa diulang: teks dengan kata-kata berul
 | Data berulang | 25.000 B | 393 B (98,4%) | 4.767 B (80,9%) | 2.958 B (88,2%) |
 | Data acak | 50.000 B | 50.391 B (-0,8%) | 51.282 B (-2,6%) | 56.238 B (-12,5%) |
 
-![Gambar 10. Perbandingan rasio kompresi tiga algoritma pada empat jenis data.](images/fig_benchmark.png)
+![Gambar 11. Perbandingan rasio kompresi tiga algoritma pada empat jenis data.](images/fig_benchmark.png)
 
-*Gambar 10. Perbandingan rasio kompresi tiga algoritma pada empat jenis data.*
+*Gambar 11. Perbandingan rasio kompresi tiga algoritma pada empat jenis data.*
 
 #### Analisis
 
@@ -251,9 +264,9 @@ Data uji dibuat sintetis agar hasilnya bisa diulang: teks dengan kata-kata berul
 
 Berkas hasil kompresi adalah data biner. Jika dibuka di Word atau Notepad, isinya tampil sebagai karakter acak. Itu normal dan bukan bug. Bagian yang terbaca (misalnya `KRES` dan nama file asli) adalah header. Untuk membuktikan hasilnya benar, berkas harus didekompres dengan aplikasi ini.
 
-![Gambar 11. Berkas hasil kompresi dibuka di Word: tampil acak, karena memang data biner.](images/garbled.png)
+![Gambar 12. Berkas hasil kompresi dibuka di Word: tampil acak, karena memang data biner.](images/garbled.png)
 
-*Gambar 11. Berkas hasil kompresi dibuka di Word: tampil acak, karena memang data biner.*
+*Gambar 12. Berkas hasil kompresi dibuka di Word: tampil acak, karena memang data biner.*
 
 > **Catatan:** Berkas hasil kompresi tidak boleh diedit atau disimpan ulang lewat Word, karena akan merusak isinya.
 
@@ -261,9 +274,9 @@ Berkas hasil kompresi adalah data biner. Jika dibuka di Word atau Notepad, isiny
 
 Tujuannya: orang lain cukup membuka halaman repository GitHub, masuk ke Releases, mengunduh satu file `.exe` dari bagian Assets, lalu langsung bisa memakai aplikasi tanpa memasang Python.
 
-![Gambar 12. Alur publikasi dari repository sampai file .exe tersedia untuk diunduh.](images/fig_github.png)
+![Gambar 13. Alur publikasi dari repository sampai file .exe tersedia untuk diunduh.](images/fig_github.png)
 
-*Gambar 12. Alur publikasi dari repository sampai file .exe tersedia untuk diunduh.*
+*Gambar 13. Alur publikasi dari repository sampai file .exe tersedia untuk diunduh.*
 
 ### 7.1 Membuat akun dan repository
 
@@ -281,9 +294,9 @@ Tujuannya: orang lain cukup membuka halaman repository GitHub, masuk ke Releases
 
 Supaya file `.exe` tidak perlu dibuat manual di laptop, dibuat workflow GitHub Actions. Caranya: **Add file, Create new file**, ketik nama `.github/workflows/build.yml` (tanda `/` otomatis membuat folder), tempel isi workflow, lalu **Commit changes**.
 
-![Gambar 13. Foto layar: menyimpan build.yml dengan Commit changes di branch main.](images/foto08.jpg)
+![Gambar 14. Foto layar: menyimpan build.yml dengan Commit changes di branch main.](images/foto08.jpg)
 
-*Gambar 13. Foto layar: menyimpan build.yml dengan Commit changes di branch main.*
+*Gambar 14. Foto layar: menyimpan build.yml dengan Commit changes di branch main.*
 
 Isi workflow:
 
@@ -345,33 +358,33 @@ Menu **Releases** tidak ada di deretan tab atas. Letaknya di kolom kanan halaman
 2. Isi judul rilis, deskripsi boleh singkat.
 3. Klik **Publish release**.
 
-![Gambar 14. Foto layar: halaman New release.](images/foto10.jpg)
+![Gambar 15. Foto layar: halaman New release.](images/foto10.jpg)
 
-*Gambar 14. Foto layar: halaman New release.*
+*Gambar 15. Foto layar: halaman New release.*
 
-![Gambar 15. Foto layar: tombol Publish release.](images/foto11.jpg)
+![Gambar 16. Foto layar: tombol Publish release.](images/foto11.jpg)
 
-*Gambar 15. Foto layar: tombol Publish release.*
+*Gambar 16. Foto layar: tombol Publish release.*
 
 ### 7.5 Menunggu build selesai
 
 Segera setelah Release dipublikasikan, Assets baru berisi **Source code (zip dan tar.gz)** yang dibuat GitHub otomatis. File `.exe` belum ada karena build masih berjalan.
 
-![Gambar 16. Release v1.0 sesaat setelah dipublikasikan: baru ada Source code.](images/rel_v10.png)
+![Gambar 17. Release v1.0 sesaat setelah dipublikasikan: baru ada Source code.](images/rel_v10.png)
 
-*Gambar 16. Release v1.0 sesaat setelah dipublikasikan: baru ada Source code.*
+*Gambar 17. Release v1.0 sesaat setelah dipublikasikan: baru ada Source code.*
 
 Di tab **Actions**, proses **Build Windows EXE** berjalan dan selesai dengan centang hijau dalam sekitar 41 detik.
 
-![Gambar 17. Build Windows EXE #1 berhasil.](images/actions_ok.png)
+![Gambar 18. Build Windows EXE #1 berhasil.](images/actions_ok.png)
 
-*Gambar 17. Build Windows EXE #1 berhasil.*
+*Gambar 18. Build Windows EXE #1 berhasil.*
 
 Setelah refresh halaman Release, file **KompresBerkas.exe** muncul di Assets.
 
-![Gambar 18. Foto layar: KompresBerkas.exe sudah ada di Assets Release v1.0.](images/foto15.jpg)
+![Gambar 19. Foto layar: KompresBerkas.exe sudah ada di Assets Release v1.0.](images/foto15.jpg)
 
-*Gambar 18. Foto layar: KompresBerkas.exe sudah ada di Assets Release v1.0.*
+*Gambar 19. Foto layar: KompresBerkas.exe sudah ada di Assets Release v1.0.*
 
 ### 7.6 Masalah: yang terunduh masih versi lama
 
@@ -384,9 +397,9 @@ Setelah file `.exe` dijalankan, tampilannya masih versi awal (tema gelap dengan 
 3. Buat Release baru (misalnya `v1.1`), lalu tunggu build selesai.
 4. Pastikan `KompresBerkas.exe` muncul di Assets rilis baru, dan hapus file `.exe` lama di folder Downloads sebelum mengunduh ulang.
 
-![Gambar 19. Foto layar: halaman Releases dengan v1.2 (Latest) yang memuat KompresBerkas.exe.](images/foto20.jpg)
+![Gambar 20. Foto layar: Release v1.1 berstatus Latest dan memuat KompresBerkas.exe di bagian Assets.](images/rilis11.jpg)
 
-*Gambar 19. Foto layar: halaman Releases dengan v1.2 (Latest) yang memuat KompresBerkas.exe.*
+*Gambar 20. Foto layar: Release v1.1 berstatus Latest dan memuat KompresBerkas.exe di bagian Assets.*
 
 ### 7.7 Link repository GitHub
 
@@ -396,7 +409,30 @@ Link berikut membuka halaman repository di GitHub. Untuk mengunduh aplikasi, pen
 https://github.com/Ferdi0608/kompresi-berkas
 ```
 
-> **Catatan:** Saat pertama dibuka, Windows SmartScreen bisa menampilkan peringatan. Klik **More info**, lalu **Run anyway**. Peringatan ini umum untuk aplikasi tanpa tanda tangan digital. Antivirus juga kadang salah menandai file buatan PyInstaller.
+### 7.8 Cara membuka aplikasi (.exe) setelah diunduh
+
+Setelah `KompresBerkas.exe` terunduh, aplikasi bisa langsung dibuka tanpa instalasi dan tanpa Python. Karena file belum bertanda tangan digital, Windows menampilkan peringatan keamanan saat pertama kali dibuka. Langkahnya:
+
+1. Buka folder **Downloads**, lalu cari `KompresBerkas.exe`. Jika file bernama sama pernah diunduh sebelumnya, Windows menambahkan angka di belakangnya, misalnya `KompresBerkas (3).exe`.
+2. Klik dua kali file tersebut. Muncul jendela biru **Windows protected your PC** (Microsoft Defender SmartScreen). Klik tulisan **More info**.
+3. Setelah **More info** diklik, nama aplikasi dan **Publisher: Unknown publisher** ditampilkan, dan tombol **Run anyway** muncul. Klik **Run anyway**.
+4. Tunggu beberapa detik sampai jendela aplikasi terbuka. Untuk file yang sama, peringatan ini biasanya tidak muncul lagi pada pembukaan berikutnya.
+
+![Gambar 21. Foto layar: peringatan Windows protected your PC. Klik More info.](images/sm1.jpg)
+
+*Gambar 21. Foto layar: peringatan Windows protected your PC. Klik More info.*
+
+![Gambar 22. Foto layar: setelah More info diklik, tombol Run anyway muncul. Klik tombol tersebut.](images/sm2.jpg)
+
+*Gambar 22. Foto layar: setelah More info diklik, tombol Run anyway muncul. Klik tombol tersebut.*
+
+> **Catatan:** Peringatan ini muncul karena file belum bertanda tangan digital (Unknown publisher), bukan karena file berbahaya. Tetap pastikan file diunduh dari repository GitHub sendiri.
+
+#### Jika tombol Run anyway tidak muncul atau file diblokir
+
+- Klik kanan file `.exe`, pilih **Properties**, centang **Unblock** di bagian bawah tab General, klik **OK**, lalu buka lagi.
+- Jika antivirus memblokir file (kadang terjadi pada file buatan PyInstaller), tambahkan file ke daftar pengecualian antivirus.
+- Jika masih tidak bisa, jalankan dari kode sumber dengan `python kompresi_berkas.py` (membutuhkan Python).
 
 ## 8. Kendala dan Solusi
 
@@ -410,7 +446,7 @@ https://github.com/Ferdi0608/kompresi-berkas
 | Menu Releases tidak terlihat | Tidak ada di deretan tab atas. | Lihat kolom kanan halaman Code, atau buka `/releases/new`. |
 | File .exe belum muncul di Release | Build di Actions belum selesai atau tidak berjalan. | Tunggu centang hijau di Actions, atau jalankan manual lewat Run workflow. |
 | Aplikasi yang terunduh versi lama | `kompresi_berkas.py` di repository belum diperbarui. | Unggah file terbaru, buat Release baru, unduh ulang. |
-| Peringatan SmartScreen | Aplikasi belum bertanda tangan digital. | More info, lalu Run anyway. |
+| Peringatan SmartScreen | Aplikasi belum bertanda tangan digital. | More info, lalu Run anyway (lihat bagian 7.8). |
 | Hasil kompresi tampil acak di Word | Berkas adalah data biner. | Normal. Buka dengan aplikasi ini lewat Dekompres atau Buka Arsip. |
 
 ## 9. Struktur Repository
@@ -428,7 +464,7 @@ kompresi-berkas/
 
 ### Pengguna biasa (Windows)
 
-1. Buka link repository di bagian 7.7, klik **Releases** di kolom kanan, unduh `KompresBerkas.exe` dari bagian **Assets**, lalu klik dua kali.
+1. Buka link repository di bagian 7.7, klik **Releases** di kolom kanan, unduh `KompresBerkas.exe` dari bagian **Assets**, lalu klik dua kali. Jika muncul peringatan Windows, ikuti bagian 7.8.
 2. Di halaman **Kompres**: pilih file atau folder, pilih algoritma, lalu klik **Kompres**.
 3. Untuk mengembalikan: pilih berkas `.rle`, `.huff`, atau `.lz77` lewat **Berkas Terkompres**, lalu klik **Dekompres**.
 4. Untuk menggabungkan banyak file dan folder, atau memakai password, buka halaman **Arsip** dan klik **+ Arsip Baru**.
